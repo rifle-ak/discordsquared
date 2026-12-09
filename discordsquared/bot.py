@@ -176,7 +176,18 @@ class Daemon:
         log.warning("guild %s: role %s deleted", gid, d.get("role_id"))
         self._track_deletes(gid, 25, "role")
 
+    async def _member_add(self, gid: int, d: dict) -> None:
+        await self.db.upsert_members(gid, [d])
+        await self._member_update(gid, d)
+
+    async def _member_remove(self, gid: int, d: dict) -> None:
+        await self.db.mark_member_left(gid, int(d["user"]["id"]))
+
+    async def _ban_add(self, gid: int, d: dict) -> None:
+        self._track_deletes(gid, 5, "ban")
+
     async def _member_update(self, gid: int, d: dict) -> None:
+        await self.db.upsert_members(gid, [d])
         u = d.get("user") or {}
         await self.db.record_member_roles(
             gid,
@@ -190,7 +201,7 @@ class Daemon:
 
     # ------------------------------------------------------------------ nuke alarm
     def _track_deletes(self, gid: int, weight: int, what: str) -> None:
-        """Weighted deletions in a 5-minute window. Channel = 50, role = 25, message = 1."""
+        """Weighted deletions in a 5-minute window. Channel 50, role 25, thread 5, ban 5, message 1."""
         now = time.monotonic()
         q = self._deletes[gid]
         q.append((now, weight))
@@ -287,4 +298,7 @@ _LIVE_HANDLERS = {
     "THREAD_DELETE": Daemon._thread_delete,
     "GUILD_ROLE_DELETE": Daemon._role_delete,
     "GUILD_MEMBER_UPDATE": Daemon._member_update,
+    "GUILD_MEMBER_ADD": Daemon._member_add,
+    "GUILD_MEMBER_REMOVE": Daemon._member_remove,
+    "GUILD_BAN_ADD": Daemon._ban_add,
 }

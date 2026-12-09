@@ -33,8 +33,8 @@ It's built for the "rogue owner/admin nukes the server" scenario on large commun
 | Automod rules, scheduled events, welcome screen, onboarding | ✅ best effort | Events only if they're still in the future |
 | Bans | ✅ | |
 | Member roles | ✅ | For members already in the target server, plus automatically when they join (daemon `--role-restore-job`) |
-| Members themselves | ❌ | Bots can't add users to a server. People rejoin with a new invite, and their roles come back automatically |
-| Other bots | ❌ | Bots must be re-invited by a human. The restore report gives you ready-made invite links with their old permissions. Their settings live on *their* servers |
+| Members themselves | ❌ (list kept ✅) | Bots can't add users to a server, so people have to rejoin through an invite. The full member list (IDs, usernames, display names, nicknames, roles, join dates) is backed up, including people who later left or got kicked, so you know who to reach out to. Their roles come back automatically when they rejoin |
+| Other bots | ❌ (list kept ✅) | Bots must be re-invited by a human. `dsq bots` lists every bot the server has had, kicked ones included, with invite links carrying their old permissions. Their settings live on *their* servers |
 | Original message timestamps and authorship | ❌ | Discord sets the time and author of every new message. Original dates are shown as day dividers (or `--timestamps inline`) |
 | Reactions, poll votes, message components (buttons) | ❌ | Archived, not replayable. Poll results are shown as text |
 | Webhook URLs, invite links, vanity URL | ❌ | URLs change. The report lists what existed |
@@ -175,6 +175,16 @@ dsq run --role-restore-job 7
 ```
 
 4. Work through the "Manual follow-ups" in the report: bot invite links, webhooks, vanity URL.
+5. Get people back. Export the old member list and contact them wherever your community also
+   lives (website, socials, other servers):
+
+```bash
+dsq members --guild OLD_ID --include-left --csv members.csv
+```
+
+```bash
+dsq bots --guild OLD_ID --target NEW_ID
+```
 
 ### Scenario: some channels were deleted
 
@@ -231,6 +241,8 @@ a server with millions of messages takes **days**. Channels replay in parallel
 | `dsq backup --guild ID` | One backup pass now (no daemon) |
 | `dsq verify` | Re-hash every stored file and report missing or corrupt ones |
 | `dsq export-attachment --id ATTACHMENT_ID --out DIR` | Pull a file out of the archive (e.g. one too big to re-upload) |
+| `dsq members --guild ID [--include-left] [--csv FILE]` | Show or export the member list. The CSV has ID, username, display name, nickname, roles, join date, and when they left |
+| `dsq bots --guild ID [--target NEW_ID]` | Every bot the server has had, with re-invite links (pre-filled for the new server with `--target`) |
 | `dsq protect ID` / `dsq unprotect ID` | Exempt a snapshot from rotation, or put it back |
 | `dsq forget-user --user ID` | Delete one person's messages, files and role history from the archive (privacy requests) |
 
@@ -276,6 +288,10 @@ Plan disk space for every attachment ever posted. Cap single files with `DSQ_MAX
 off-site. A backup that lives on one disk isn't a backup.
 
 ## Privacy
+
+The member list is personal data. CSV exports are written readable only by you, and any cell that
+starts with `=`, `+`, `-` or `@` gets a `'` in front, so a username can't run as a spreadsheet
+formula.
 
 This archives your members' messages, including ones they later delete. Tell your community
 (put it in the rules), restrict who can access the backup host, and use `dsq forget-user`

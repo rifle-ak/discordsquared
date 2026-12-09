@@ -19,6 +19,7 @@ import aiohttp
 import discord
 
 from . import api as A
+from . import exports
 from .backup import BackupEngine
 from .blobs import BlobStore
 from .bot import Daemon, make_client
@@ -423,6 +424,60 @@ async def cmd_protect(args, settings: Settings) -> int:
     return 0
 
 
+async def _latest_snapshot(archive: Archive, guild: int) -> dict | None:
+    try:
+        return (await archive.get_snapshot(guild))[2]
+    except LookupError:
+        return None
+
+
+async def cmd_members(args, settings: Settings) -> int:
+    archive, _ = await _open(settings)
+    try:
+        bots = True if args.bots_only else (False if args.humans_only else None)
+        members = await archive.list_members(args.guild, include_left=args.include_left, bots=bots)
+        roles = {uid: rec["roles"] for uid, rec in (await archive.member_roles_as_of(args.guild, None)).items()}
+        names = exports.role_names(await _latest_snapshot(archive, args.guild))
+    finally:
+        await archive.close()
+    if not members:
+        print("No members recorded yet. Run a backup with the Server Members intent enabled.", file=sys.stderr)
+        return 1
+    if args.csv:
+        exports.write_private(Path(args.csv), exports.members_csv(members, roles, names))
+        print(f"Wrote {len(members)} member(s) to {args.csv} (readable only by you).")
+        return 0
+    present = sum(1 for m in members if not m["left_at"])
+    print(f"{len(members)} member(s) ({present} currently in the server)")
+    for m in members:
+        tag = " [bot]" if m["is_bot"] else ""
+        gone = f"  (left {m['left_at']})" if m["left_at"] else ""
+        shown = m["global_name"] or ""
+        print(f"  {m['user_id']:>20}  {m['username'] or '?':<32} {shown:<32}{tag}{gone}")
+    return 0
+
+
+async def cmd_bots(args, settings: Settings) -> int:
+    archive, _ = await _open(settings)
+    try:
+        roster = await archive.list_members(args.guild, include_left=True, bots=True)
+        snap = await _latest_snapshot(archive, args.guild)
+    finally:
+        await archive.close()
+    bots = exports.bot_list(roster, snap, args.target)
+    if not bots:
+        print("No bots recorded yet. Run a backup with the Server Members intent enabled.", file=sys.stderr)
+        return 1
+    print(f"{len(bots)} bot(s). Links grant the permissions each bot's role had in the backup.")
+    print("Each bot's own settings (levels, tickets, custom commands...) live on that bot's servers.\n")
+    for b in bots:
+        status = f"left/kicked {b['left_at']}" if b["left_at"] else "in server"
+        admin = "  [Administrator]" if b["has_admin"] else ""
+        print(f"{b['username'] or '?'} ({b['id']}), {status}{admin}")
+        print(f"  {b['invite_url']}")
+    return 0
+
+
 # ---------------------------------------------------------------------- parser
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dsq", description="DiscordSquared: back up and restore Discord servers")
@@ -508,6 +563,18 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser("export-attachment", help="copy an archived attachment out of the blob store")
     e.add_argument("--id", type=int, required=True)
     e.add_argument("--out", required=True)
+    mb = sub.add_parser("members", help="show or export the member roster (usernames, IDs, roles)")
+    mb.add_argument("--guild", type=int, required=True)
+    mb.add_argument("--include-left", action="store_true", help="include people who left or were kicked")
+    who = mb.add_mutually_exclusive_group()
+    who.add_argument("--bots-only", action="store_true")
+    who.add_argument("--humans-only", action="store_true")
+    mb.add_argument("--csv", help="write a CSV file instead of printing")
+
+    bt = sub.add_parser("bots", help="list every bot the server has had, with re-invite links")
+    bt.add_argument("--guild", type=int, required=True)
+    bt.add_argument("--target", type=int, help="new server id, to pre-select it in the invite links")
+
     for name, text in (
         ("protect", "keep a snapshot forever (exempt from rotation)"),
         ("unprotect", "put a protected snapshot back into normal rotation"),
@@ -523,6 +590,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {
     "forget-user": cmd_forget_user,
+    "members": cmd_members,
+    "bots": cmd_bots,
     "protect": cmd_protect,
     "unprotect": cmd_protect,
     "backup": cmd_backup,

@@ -88,3 +88,19 @@ async def test_nuke_alarm_fires_once(daemon, caplog):
 def test_alert_webhook_must_be_discord(tmp_path):
     with pytest.raises(ValueError):
         Daemon(make_client(live=True), Settings(data_dir=tmp_path), None, None, alert_webhook="https://evil.example/x")
+
+
+async def test_live_join_leave_updates_roster(daemon):
+    d, archive = daemon
+    u = {"id": "42", "username": "newbie"}
+    await d.on_socket_raw_receive(
+        json.dumps({"op": 0, "t": "GUILD_MEMBER_ADD", "d": {"guild_id": str(GID), "user": u, "roles": []}})
+    )
+    await _drain(d)
+    assert [m["username"] for m in await archive.list_members(GID)] == ["newbie"]
+    await d.on_socket_raw_receive(
+        json.dumps({"op": 0, "t": "GUILD_MEMBER_REMOVE", "d": {"guild_id": str(GID), "user": u}})
+    )
+    await _drain(d)
+    assert await archive.list_members(GID) == []
+    assert len(await archive.list_members(GID, include_left=True)) == 1
