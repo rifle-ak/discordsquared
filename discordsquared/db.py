@@ -83,6 +83,24 @@ CREATE TABLE IF NOT EXISTS assets (
     PRIMARY KEY (kind, ref)
 );
 
+-- Roster: everyone who has been a member since the backup started. Rows are never removed
+-- when someone leaves or is kicked; left_at is set instead, so a mass kick doesn't erase who
+-- was in the community.
+CREATE TABLE IF NOT EXISTS members (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    username TEXT,
+    global_name TEXT,
+    nick TEXT,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    avatar TEXT,
+    joined_at TEXT,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    left_at TEXT,
+    PRIMARY KEY (guild_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS member_roles (
     guild_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
@@ -502,6 +520,7 @@ class Archive:
         cur = await self.conn.execute("DELETE FROM messages WHERE author_id=?", (user_id,))
         removed = cur.rowcount
         await self.conn.execute("DELETE FROM member_roles WHERE user_id=?", (user_id,))
+        await self.conn.execute("DELETE FROM members WHERE user_id=?", (user_id,))
         await self.conn.commit()
         orphans = []
         for sha in candidates:
@@ -531,6 +550,73 @@ class Archive:
             (guild_id, user_id, utcnow(), roles_json, nick, int(is_bot), username),
         )
         return True
+
+    async def upsert_members(self, guild_id: int, members: list[dict[str, Any]]) -> None:
+        """Record members from API/gateway member payloads (each has a ``user`` object)."""
+        now = utcnow()
+        rows = []
+        for m in members:
+            u = m.get("user") or {}
+            if not u.get("id"):
+                continue
+            rows.append(
+                (
+                    guild_id,
+                    int(u["id"]),
+                    u.get("username"),
+                    u.get("global_name"),
+                    m.get("nick"),
+                    int(bool(u.get("bot"))),
+                    u.get("avatar"),
+                    m.get("joined_at"),
+                    now,
+                    now,
+                )
+            )
+        await self.conn.executemany(
+            """INSERT INTO members(guild_id, user_id, username, global_name, nick, is_bot, avatar, joined_at,
+                                   first_seen_at, last_seen_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                 username=COALESCE(excluded.username, members.username),
+                 global_name=COALESCE(excluded.global_name, members.global_name),
+                 nick=excluded.nick, is_bot=excluded.is_bot,
+                 avatar=COALESCE(excluded.avatar, members.avatar),
+                 joined_at=COALESCE(excluded.joined_at, members.joined_at),
+                 last_seen_at=excluded.last_seen_at, left_at=NULL""",
+            rows,
+        )
+        await self.conn.commit()
+
+    async def mark_member_left(self, guild_id: int, user_id: int) -> None:
+        await self.conn.execute(
+            "UPDATE members SET left_at=? WHERE guild_id=? AND user_id=? AND left_at IS NULL",
+            (utcnow(), guild_id, user_id),
+        )
+        await self.conn.commit()
+
+    async def mark_unseen_members_left(self, guild_id: int, sweep_started: str) -> int:
+        """After a *complete* member sweep: anyone not seen during it has left."""
+        cur = await self.conn.execute(
+            "UPDATE members SET left_at=? WHERE guild_id=? AND left_at IS NULL AND last_seen_at < ?",
+            (utcnow(), guild_id, sweep_started),
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
+    async def list_members(
+        self, guild_id: int, *, include_left: bool = False, bots: bool | None = None
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM members WHERE guild_id=?"
+        args: list[Any] = [guild_id]
+        if not include_left:
+            sql += " AND left_at IS NULL"
+        if bots is not None:
+            sql += " AND is_bot=?"
+            args.append(int(bots))
+        sql += " ORDER BY is_bot DESC, LOWER(COALESCE(username, '')), user_id"
+        async with self.conn.execute(sql, args) as cur:
+            return [dict(r) for r in await cur.fetchall()]
 
     async def commit(self) -> None:
         await self.conn.commit()

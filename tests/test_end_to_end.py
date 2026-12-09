@@ -366,3 +366,16 @@ async def test_rotation_never_loses_pre_incident_snapshot(world):
     assert good in [s["id"] for s in snaps]
     assert [s["protected"] for s in snaps if s["id"] == good] == [True]
     assert len([s for s in snaps if not s["protected"]]) == 2
+
+
+async def test_backup_keeps_full_roster_after_mass_kick(world):
+    api, archive, blobs, ids = world
+    await backup(api, archive, blobs)
+    del api.guilds[SRC].members[BOB]  # kicked
+    await archive.conn.execute("UPDATE members SET last_seen_at='2000-01-01T00:00:00+00:00'")
+    await archive.commit()
+    report = await backup(api, archive, blobs)
+    assert report["members_left_since_last_pass"] == 1
+    everyone = {m["username"]: m for m in await archive.list_members(SRC, include_left=True)}
+    assert {"alice", "bob", "dsq"} <= everyone.keys()
+    assert everyone["bob"]["left_at"] and not everyone["alice"]["left_at"]

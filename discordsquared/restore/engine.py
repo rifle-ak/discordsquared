@@ -1180,10 +1180,13 @@ class RestoreEngine:
             managed = next((r for r in self.snap["roles"] if (r.get("tags") or {}).get("bot_id") == b["id"]), None)
             perms = managed.get("permissions", "0") if managed else "0"
             self.report.manual.append(
-                f"Re-invite bot {b.get('username')} ({b['id']}): "
-                f"https://discord.com/oauth2/authorize?client_id={b['id']}&scope=bot+applications.commands"
-                f"&permissions={perms}&guild_id={self.dst}&disable_guild_select=true"
+                f"Re-invite bot {b.get('username')} ({b['id']}): {P.bot_invite_url(b['id'], perms, self.dst)}"
                 " — its own settings/data live on the bot's servers and must be reconfigured there."
+            )
+        if not self.same_guild:
+            self.report.manual.append(
+                f"Members have to rejoin on their own. Export the old member list to reach out to them: "
+                f"dsq members --guild {self.src} --include-left --csv members.csv"
             )
         hooks = self.snap.get("webhooks") or []
         incoming = [h for h in hooks if h.get("type") == 1]

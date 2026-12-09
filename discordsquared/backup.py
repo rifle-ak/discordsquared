@@ -208,11 +208,13 @@ class BackupEngine:
         count = 0
         bots: list[dict] = []
         after = 0
+        sweep_started = utcnow()
         try:
             while True:
                 page = await self.api.members_page(guild_id, after)
                 if not page:
                     break
+                await self.db.upsert_members(guild_id, page)
                 for m in page:
                     u = m["user"]
                     roles = [int(r) for r in m.get("roles", [])]
@@ -220,7 +222,14 @@ class BackupEngine:
                         guild_id, int(u["id"]), roles, m.get("nick"), bool(u.get("bot")), u.get("username")
                     )
                     if u.get("bot"):
-                        bots.append({"id": u["id"], "username": u.get("username"), "roles": m.get("roles", [])})
+                        bots.append(
+                            {
+                                "id": u["id"],
+                                "username": u.get("username"),
+                                "global_name": u.get("global_name"),
+                                "roles": m.get("roles", []),
+                            }
+                        )
                     count += 1
                 await self.db.commit()
                 after = max(int(m["user"]["id"]) for m in page)
@@ -229,8 +238,13 @@ class BackupEngine:
         except discord.Forbidden:
             report["errors"].append(
                 "members: forbidden. Enable the SERVER MEMBERS privileged intent in the "
-                "Developer Portal; member role history was not updated"
+                "Developer Portal; member list and role history were not updated"
             )
+            return count, bots
+        # Only a complete pass can tell us who's gone.
+        left = await self.db.mark_unseen_members_left(guild_id, sweep_started)
+        if left:
+            report["members_left_since_last_pass"] = left
         return count, bots
 
     # ================================================================== messages

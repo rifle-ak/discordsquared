@@ -58,6 +58,20 @@ def is_privileged(permissions: int | str) -> bool:
     return bool(int(permissions) & PRIVILEGED)
 
 
+def bot_invite_url(bot_id: int | str, permissions: int | str, guild_id: int | str | None = None) -> str:
+    """OAuth2 link to add a bot back with the permissions its role used to have.
+
+    Uses the bot's user id as the application id, which is true for every bot made since
+    2016-ish. For older bots the link says "unknown application": use the bot's own site."""
+    url = (
+        f"https://discord.com/oauth2/authorize?client_id={bot_id}&scope=bot+applications.commands"
+        f"&permissions={int(permissions)}"
+    )
+    if guild_id:
+        url += f"&guild_id={guild_id}&disable_guild_select=true"
+    return url
+
+
 def snowflake_time(sf: int | str) -> datetime:
     return datetime.fromtimestamp(((int(sf) >> 22) + 1420070400000) / 1000, tz=timezone.utc)
 
