@@ -339,3 +339,30 @@ async def test_forbidden_channel_does_not_abort_backup(world):
     report = await backup(api, archive, blobs)
     assert report["messages"]["forbidden"] == 1
     assert report["messages"]["new_messages"] == 10
+
+
+async def test_rotation_never_loses_pre_incident_snapshot(world):
+    api, archive, blobs, ids = world
+    eng = BackupEngine(api, archive, blobs, None, max_attachment_bytes=10_000_000, keep_snapshots=2)
+    src = api.guilds[SRC]
+    for i in range(3):  # healthy growth: a few structure changes over time
+        cid = nid()
+        src.channels[cid] = {"id": str(cid), "type": 0, "name": f"extra{i}", "position": 10 + i}
+        await eng.run(SRC, messages=False)
+    good = (await archive.list_snapshots(SRC))[-1]["id"]
+    assert len(await archive.list_snapshots(SRC)) == 2
+
+    # Nuke: most channels deleted, then several more 12-hour backups run before anyone notices.
+    for cid in [c for c in src.channels if src.channels[c]["type"] != 11][:7]:
+        del src.channels[cid]
+    report = await eng.run(SRC, messages=False)
+    assert any("protected" in e for e in report["errors"])
+    for i in range(4):
+        cid = nid()
+        src.channels[cid] = {"id": str(cid), "type": 0, "name": f"spam{i}", "position": 30 + i}
+        await eng.run(SRC, messages=False)
+
+    snaps = await archive.list_snapshots(SRC)
+    assert good in [s["id"] for s in snaps]
+    assert [s["protected"] for s in snaps if s["id"] == good] == [True]
+    assert len([s for s in snaps if not s["protected"]]) == 2

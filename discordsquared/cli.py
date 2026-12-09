@@ -70,6 +70,7 @@ async def cmd_backup(args, settings: Settings) -> int:
                 max_attachment_bytes=settings.max_attachment_bytes,
                 download_concurrency=settings.download_concurrency,
                 channel_concurrency=settings.channel_concurrency,
+                keep_snapshots=settings.keep_snapshots,
             )
             for gid in guilds:
                 report = await engine.run(
@@ -137,9 +138,9 @@ async def cmd_snapshots(args, settings: Settings) -> int:
             prev = None
             for s in snaps:
                 sm = s["summary"]
-                flag = ""
+                flag = "   [protected]" if s["protected"] else ""
                 if prev and prev["channels"] and sm["channels"] < prev["channels"] * 0.8:
-                    flag = "   <-- channel count dropped >20%"
+                    flag += "   <-- channel count dropped >20%"
                 if prev and prev["roles"] and sm["roles"] < prev["roles"] * 0.8:
                     flag += "   <-- role count dropped >20%"
                 print(
@@ -408,6 +409,20 @@ async def cmd_forget_user(args, settings: Settings) -> int:
     return 0
 
 
+async def cmd_protect(args, settings: Settings) -> int:
+    archive, _ = await _open(settings)
+    try:
+        ok = await archive.set_protected(args.snapshot, args.cmd == "protect")
+    finally:
+        await archive.close()
+    if not ok:
+        print(f"No snapshot {args.snapshot}", file=sys.stderr)
+        return 1
+    state = "protected from rotation" if args.cmd == "protect" else "back in normal rotation"
+    print(f"Snapshot {args.snapshot} is {state}.")
+    return 0
+
+
 # ---------------------------------------------------------------------- parser
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dsq", description="DiscordSquared: back up and restore Discord servers")
@@ -493,6 +508,13 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser("export-attachment", help="copy an archived attachment out of the blob store")
     e.add_argument("--id", type=int, required=True)
     e.add_argument("--out", required=True)
+    for name, text in (
+        ("protect", "keep a snapshot forever (exempt from rotation)"),
+        ("unprotect", "put a protected snapshot back into normal rotation"),
+    ):
+        pp = sub.add_parser(name, help=text)
+        pp.add_argument("snapshot", type=int)
+
     f = sub.add_parser("forget-user", help="delete one user's messages and files from the archive (privacy request)")
     f.add_argument("--user", type=int, required=True)
     f.add_argument("--yes", action="store_true")
@@ -501,6 +523,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {
     "forget-user": cmd_forget_user,
+    "protect": cmd_protect,
+    "unprotect": cmd_protect,
     "backup": cmd_backup,
     "run": cmd_run,
     "snapshots": cmd_snapshots,
