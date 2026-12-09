@@ -301,6 +301,7 @@ a server with millions of messages takes **days**. Channels replay in parallel
 | Command | What it does |
 |---|---|
 | `dsq backup --guild ID` | One backup pass now (no daemon) |
+| `dsq status` | Progress and estimated time left of the running (or last) backup pass |
 | `dsq verify` | Re-hash every stored file and report missing or corrupt ones |
 | `dsq export-attachment --id ATTACHMENT_ID --out DIR` | Pull a file out of the archive (e.g. one too big to re-upload) |
 | `dsq members --guild ID [--include-left] [--csv FILE]` | Show or export the member list. The CSV has ID, username, display name, nickname, roles, join date, and when they left |
@@ -314,6 +315,25 @@ a server with millions of messages takes **days**. Channels replay in parallel
 |---|---|---|
 | `DSQ_INTERVAL_MINUTES` | `720` (12 h) | Time between full backup passes |
 | `DSQ_KEEP_SNAPSHOTS` | `2` | Structure snapshots kept in rotation (`0` keeps all) |
+| `DSQ_PROGRESS_SECONDS` | `60` | How often a running backup logs its progress |
+
+### Progress and time left
+
+A running pass logs a progress line every minute:
+
+```
+guild 1234…: [########------------] ~41.3% | 212/530 channels+threads | 1,204,331 messages | 18,220 files (41.7 GB) | ~5h 12m left
+```
+
+Before that it logs which phase it's in (members, snapshot, thread scan). The same numbers are
+written to `data/status-<guild id>.json`, which you can open in Pterodactyl's File Manager, or
+print with `dsq status`.
+
+The percentage and time left are **estimates**. Discord doesn't tell bots how many messages a
+channel holds, so progress is measured by how far back in time each channel has been archived
+compared to its newest message. A channel that was much busier in some months than others will
+make the estimate drift, so expect it to firm up as the pass goes on. The first pass is the long
+one; later passes only fetch what's new and usually finish in minutes.
 
 What rotates and what doesn't:
 

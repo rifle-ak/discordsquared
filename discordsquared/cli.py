@@ -72,6 +72,8 @@ async def cmd_backup(args, settings: Settings) -> int:
                 download_concurrency=settings.download_concurrency,
                 channel_concurrency=settings.channel_concurrency,
                 keep_snapshots=settings.keep_snapshots,
+                status_dir=settings.data_dir,
+                progress_every=settings.progress_seconds,
             )
             for gid in guilds:
                 report = await engine.run(
@@ -478,6 +480,27 @@ async def cmd_bots(args, settings: Settings) -> int:
     return 0
 
 
+async def cmd_status(args, settings: Settings) -> int:
+    files = sorted(settings.data_dir.glob("status-*.json"))
+    if not files:
+        print("No backup has run yet.")
+        return 1
+    for f in files:
+        s = json.loads(f.read_text())
+        line = f"guild {s['guild_id']}: {s['phase']}"
+        if s.get("percent") is not None:
+            line += f" ~{s['percent']}%"
+            line += f", {s['eta']} left" if s.get("eta") else ", estimating time left"
+        if s.get("detail"):
+            line += f" ({s['detail']})"
+        print(line)
+        print(
+            f"  this pass: {s['messages_this_pass']:,} messages, {s['files_this_pass']:,} files, "
+            f"{s['channels_done']}/{s['channels_total']} channels+threads   (updated {s['updated_at']})"
+        )
+    return 0
+
+
 # ---------------------------------------------------------------------- parser
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dsq", description="DiscordSquared: back up and restore Discord servers")
@@ -563,6 +586,8 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser("export-attachment", help="copy an archived attachment out of the blob store")
     e.add_argument("--id", type=int, required=True)
     e.add_argument("--out", required=True)
+    sub.add_parser("status", help="show progress of the current/last backup pass")
+
     mb = sub.add_parser("members", help="show or export the member roster (usernames, IDs, roles)")
     mb.add_argument("--guild", type=int, required=True)
     mb.add_argument("--include-left", action="store_true", help="include people who left or were kicked")
@@ -591,6 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "forget-user": cmd_forget_user,
     "members": cmd_members,
+    "status": cmd_status,
     "bots": cmd_bots,
     "protect": cmd_protect,
     "unprotect": cmd_protect,

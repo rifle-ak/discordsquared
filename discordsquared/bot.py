@@ -78,6 +78,8 @@ class Daemon:
                 download_concurrency=self.settings.download_concurrency,
                 channel_concurrency=self.settings.channel_concurrency,
                 keep_snapshots=self.settings.keep_snapshots,
+                status_dir=self.settings.data_dir,
+                progress_every=self.settings.progress_seconds,
             )
             await self._load_role_jobs()
             self._spawn(self._scheduler())

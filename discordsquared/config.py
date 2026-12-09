@@ -66,6 +66,7 @@ class Settings:
     guilds: list[int] = field(default_factory=list)
     interval_minutes: int = 720
     keep_snapshots: int = 2
+    progress_seconds: int = 60
     max_attachment_bytes: int = 500 * 1024 * 1024
     download_concurrency: int = 6
     channel_concurrency: int = 4
@@ -86,6 +87,7 @@ class Settings:
             guilds=_guild_list(os.environ.get("DSQ_GUILDS")),
             interval_minutes=_int_env("DSQ_INTERVAL_MINUTES", 720),
             keep_snapshots=_int_env("DSQ_KEEP_SNAPSHOTS", 2, minimum=0),
+            progress_seconds=_int_env("DSQ_PROGRESS_SECONDS", 60, minimum=5),
             max_attachment_bytes=_int_env("DSQ_MAX_ATTACHMENT_MB", 500) * 1024 * 1024,
             download_concurrency=_int_env("DSQ_DOWNLOAD_CONCURRENCY", 6),
             channel_concurrency=_int_env("DSQ_CHANNEL_CONCURRENCY", 4),
