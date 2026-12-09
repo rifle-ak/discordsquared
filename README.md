@@ -1,0 +1,270 @@
+# DiscordSquared
+
+Disaster recovery for Discord servers. It keeps a continuous, append-only backup of a server
+(structure, settings, messages, images, videos, emojis, stickers, member roles, bans) and
+can restore it either back into the same server or into a brand-new one.
+
+It's built for the "rogue owner/admin nukes the server" scenario on large community servers:
+
+- **Nothing done in Discord can delete the archive.** Deleted messages are flagged, not removed.
+  Edits keep the previous text. Snapshots are immutable. Role changes are kept as history.
+- **Live capture.** The daemon records messages, edits and deletes as they happen, so you lose
+  close to nothing, even if the bot gets kicked mid-attack.
+- **Nuke alarm.** Mass deletion of channels, roles or messages triggers a critical log entry and,
+  optionally, a post to a Discord webhook in a *different* server.
+- **Restores are additive and resumable.** A restore never deletes anything. Every created object
+  is recorded, so if the restore is interrupted, `--job N` continues where it stopped.
+- **Restores can only be started from the command line.** There are no slash commands. A
+  compromised Discord account can't trigger or abuse a restore.
+
+## What gets restored, and what Discord makes impossible
+
+| Thing | Restored? | Notes |
+|---|---|---|
+| Categories, text/voice/forum/media/stage/announcement channels | ✅ | Order, topics, slowmode, NSFW, forum tags, default reactions, all permission overwrites (remapped to the new role IDs) |
+| Roles | ✅ | Name, color, permissions, hoist, mentionable, icon (icon needs boost level 2) |
+| Server settings | ✅ | Name, icon, banner/splash (if boosted), verification, notification and content-filter levels, system/rules/AFK channels, Community |
+| Emojis, stickers, soundboard | ✅ | Up to the target server's boost-level slot limits. Animated Lottie stickers are archived but skipped on restore (normal servers can't upload that format) |
+| Messages | ✅ *as webhook messages* | Each message is posted with the original author's name and avatar. See below |
+| Attachments (images, video, files) | ✅ | Downloaded at backup time (Discord's file links expire). Re-uploaded if under the target's upload limit (10 MB unboosted, 50 MB at level 2, 100 MB at level 3). Larger files stay in the archive and get a note in the channel |
+| Threads and forum posts | ✅ | Including archived and private ones, applied tags, archived/locked state |
+| Pins | ✅ | |
+| Replies | ✅ *as a quote line* | Webhooks can't send real replies, so you get `↪ replying to Name: …` with a jump link |
+| Automod rules, scheduled events, welcome screen, onboarding | ✅ best effort | Events only if they're still in the future |
+| Bans | ✅ | |
+| Member roles | ✅ | For members already in the target server, plus automatically when they join (daemon `--role-restore-job`) |
+| Members themselves | ❌ | Bots can't add users to a server. People rejoin with a new invite, and their roles come back automatically |
+| Other bots | ❌ | Bots must be re-invited by a human. The restore report gives you ready-made invite links with their old permissions. Their settings live on *their* servers |
+| Original message timestamps and authorship | ❌ | Discord sets the time and author of every new message. Original dates are shown as day dividers (or `--timestamps inline`) |
+| Reactions, poll votes, message components (buttons) | ❌ | Archived, not replayable. Poll results are shown as text |
+| Webhook URLs, invite links, vanity URL | ❌ | URLs change. The report lists what existed |
+| Server boosts, server ID, channel IDs | ❌ | New server means new IDs. Mentions inside restored messages are rewritten to the new IDs |
+
+## How it protects you from a malicious owner
+
+The archive only helps if the attacker can't reach it. Get these right:
+
+1. **The bot application must not be owned by the server owner.** Whoever owns the app in the
+   Discord Developer Portal can reset its token. Create it under a
+   [Developer Team](https://discord.com/developers/teams) run by people you trust.
+2. **Run it on a machine the server's admins don't have access to**, and copy `DSQ_DATA_DIR`
+   off-site (`restic` or `rclone` to encrypted storage) on a schedule.
+3. **Give the bot a role at the top of the role list with Administrator.** That's the only way it
+   can see every private channel. An attacker can still kick it, but everything archived up to
+   that moment is safe, and live capture means "that moment" is current.
+
+## Setup
+
+### 1. Create the bot
+
+1. <https://discord.com/developers/applications> → New Application (under your Team).
+2. **Bot** tab → turn on **Server Members Intent** and **Message Content Intent**.
+   Without Message Content, Discord sends empty message text. Without Server Members, role
+   history isn't recorded.
+3. Copy the token. Treat it like a password.
+4. Invite it with Administrator (permission integer `8`):
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot&permissions=8`
+5. Drag its role to the top of the server's role list.
+
+### 2. Install
+
+Python 3.10+.
+
+```bash
+git clone https://github.com/rifle-ak/discordsquared && cd discordsquared
+```
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate && pip install -e .
+```
+
+Put the token in a file only the service user can read:
+
+```bash
+install -m 600 /dev/null ~/.dsq-token && nano ~/.dsq-token
+```
+
+Configure with environment variables (see `.env.example`):
+
+```bash
+export DSQ_TOKEN_FILE=~/.dsq-token
+export DSQ_DATA_DIR=/srv/dsq-data
+export DSQ_GUILDS=123456789012345678
+```
+
+### 3. Run it
+
+The first pass archives the whole history. On a large server that takes hours (Discord returns
+100 messages per request). It's resumable, so just restart it if it's interrupted.
+
+```bash
+dsq run
+```
+
+Optional: get alerted somewhere the attacker can't delete it.
+
+```bash
+export DSQ_ALERT_WEBHOOK=https://discord.com/api/webhooks/...   # a channel in a different server
+```
+
+Example systemd unit (`/etc/systemd/system/dsq.service`):
+
+```ini
+[Unit]
+Description=DiscordSquared backup daemon
+After=network-online.target
+
+[Service]
+User=dsq
+WorkingDirectory=/opt/discordsquared
+Environment=DSQ_TOKEN_FILE=/etc/dsq/token
+Environment=DSQ_DATA_DIR=/srv/dsq-data
+Environment=DSQ_GUILDS=123456789012345678
+ExecStart=/opt/discordsquared/.venv/bin/dsq run
+Restart=always
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/dsq-data
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Restoring
+
+Always start with `--dry-run`. It shows what would be created and changes nothing.
+
+### Find the right point in time
+
+```bash
+dsq snapshots --guild OLD_ID
+```
+
+A new snapshot is only stored when the structure actually changes, and drops of more than 20% in
+channels or roles are flagged. To see exactly what changed between two snapshots:
+
+```bash
+dsq diff --guild OLD_ID 41 42
+```
+
+The key option is **`--before <incident time>`**. It picks the last snapshot from before the
+incident, brings back messages deleted *after* that time (messages people deleted themselves
+earlier stay deleted), and restores member roles as they were at that moment.
+
+### Scenario: the whole server was deleted
+
+1. Create a new server and invite the bot with Administrator (step 4 above). Move its role to the top.
+2. Restore:
+
+```bash
+dsq restore --source OLD_ID --target NEW_ID --before 2026-12-01T18:30Z --dry-run
+```
+
+```bash
+dsq restore --source OLD_ID --target NEW_ID --before 2026-12-01T18:30Z
+```
+
+3. Keep members' roles coming back as people rejoin (use the job ID printed by the restore):
+
+```bash
+dsq run --role-restore-job 7
+```
+
+4. Work through the "Manual follow-ups" in the report: bot invite links, webhooks, vanity URL.
+
+### Scenario: some channels were deleted
+
+Same server. Only missing things are recreated:
+
+```bash
+dsq restore --source GUILD_ID --target GUILD_ID --before 2026-12-01T18:30Z --only roles,channels,messages
+```
+
+### Scenario: one channel, into the same or a new server
+
+```bash
+dsq channels --guild OLD_ID
+```
+
+```bash
+dsq restore --source OLD_ID --target TARGET_ID --channel 987654321098765432
+```
+
+### Scenario: messages purged from a channel that still exists
+
+Channels that still exist only get back the messages that were deleted after `--before`, so you
+don't get duplicates:
+
+```bash
+dsq restore --source GUILD_ID --target GUILD_ID --before 2026-12-01T18:30Z --only messages
+```
+
+### Scenario: an admin stripped everyone's roles
+
+```bash
+dsq restore --source GUILD_ID --target GUILD_ID --before 2026-12-01T18:30Z --only member_roles
+```
+
+### Safety defaults
+
+- Restored messages never ping anyone, and `@everyone`/`@here` in old messages are defanged.
+- Roles with moderation or admin permissions (ban, kick, manage server/roles/channels/messages,
+  Administrator…) are **not** automatically handed back to members. The report lists who had them
+  so a human can review. Use `--include-privileged-roles` to override.
+- You must type the target server's name to confirm (or pass `--yes`).
+
+### How long does a restore take?
+
+Structure takes minutes. Messages are the slow part: Discord rate-limits webhooks per channel, so
+a server with millions of messages takes **days**. Channels replay in parallel
+(`--channel-concurrency`, default 3). Run it in `tmux` or as a service. If it stops, re-run with
+`--job N` to continue. At most one message may be duplicated at the point it was interrupted.
+
+## Other commands
+
+| Command | What it does |
+|---|---|
+| `dsq backup --guild ID` | One backup pass now (no daemon) |
+| `dsq verify` | Re-hash every stored file and report missing or corrupt ones |
+| `dsq export-attachment --id ATTACHMENT_ID --out DIR` | Pull a file out of the archive (e.g. one too big to re-upload) |
+| `dsq forget-user --user ID` | Delete one person's messages, files and role history from the archive (privacy requests) |
+
+## Storage
+
+Everything lives in `DSQ_DATA_DIR`:
+
+- `archive.sqlite3` holds messages, snapshots, history and restore jobs.
+- `blobs/` holds files, named by SHA-256. The same file posted 500 times is stored once.
+
+Plan disk space for every attachment ever posted. Cap single files with `DSQ_MAX_ATTACHMENT_MB`
+(default 500). The directory is created `0700`. Put it on an encrypted disk, and copy it
+off-site. A backup that lives on one disk isn't a backup.
+
+## Privacy
+
+This archives your members' messages, including ones they later delete. Tell your community
+(put it in the rules), restrict who can access the backup host, and use `dsq forget-user`
+for deletion requests. If someone is still in the server after `forget-user`, their new
+messages keep being archived.
+
+## Development
+
+```bash
+pip install -e '.[dev]'
+```
+
+```bash
+pytest
+```
+
+```bash
+ruff check . && ruff format --check .
+```
+
+The tests run a full backup → restore → resume cycle against an in-memory fake of the Discord API.
+They have not been run against live Discord. Do a dry run, then a real restore into a throwaway
+server, before you rely on this.
+
+## License
+
+GPL-3.0. See `LICENSE`.
