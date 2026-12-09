@@ -134,6 +134,68 @@ ReadWritePaths=/srv/dsq-data
 WantedBy=multi-user.target
 ```
 
+## Running on Pterodactyl (generic Python egg)
+
+The generic Python egg runs one `.py` file and installs from `requirements.txt`. Use `run.py`,
+which reads its settings from a `.env` file in the server's root folder.
+
+**Create the server:**
+
+| Panel field | Value |
+|---|---|
+| Docker image | Python 3.13 (3.10 or newer works) |
+| Git Repo Address | `https://github.com/rifle-ak/discordsquared` |
+| Git Branch | `main` |
+| User Uploaded Files | `0` (off) |
+| Auto Update | `0` (off) recommended: you choose when new code runs |
+| App py file | `run.py` |
+| Requirements file | `requirements.txt` |
+| Additional Python packages | leave empty |
+| Git Username / Access Token | leave empty (the repo is public) |
+| Allocation (port) | anything; the bot only makes outgoing connections and nothing listens on it |
+| Disk | generous: every attachment ever posted is stored. Raise it as the archive grows |
+| Memory | start at 1 GB and adjust from what the panel graph shows |
+
+**Then, in the File Manager, create `.env` in the root folder:**
+
+```ini
+DISCORD_TOKEN=your-bot-token
+DSQ_GUILDS=123456789012345678
+# Optional:
+# DSQ_ALERT_WEBHOOK=https://discord.com/api/webhooks/...
+# DSQ_INTERVAL_MINUTES=720
+# DSQ_KEEP_SNAPSHOTS=2
+```
+
+`run.py` sets `.env` to owner-only permissions on start. Data goes to `data/` in the same folder.
+Start the server and the console shows `DiscordSquared started: dsq run`.
+
+The egg's "startup done" text defaults to a placeholder, so the panel may show *Starting*
+forever even though the bot is running fine. If you're a panel admin, set the egg's
+Configuration → Start Configuration to `{"done": "DiscordSquared started"}`.
+
+**Running other commands (restore, members export, …):** the panel can only run the startup
+file, so put the command in `.env` and restart:
+
+```ini
+DSQ_COMMAND=restore --source OLD_ID --target NEW_ID --before 2026-12-01T18:30Z --dry-run
+```
+
+Read the output in the console. For the real restore, remove `--dry-run`, restart, and type the
+server name into the console when it asks. When it finishes, delete the `DSQ_COMMAND` line (or
+set it back to `run`) and restart to resume backups. While a one-off command runs, the backup
+daemon isn't running.
+
+**Who can get at it:** anyone with File Manager or console access to this Pterodactyl server can
+read the token and the archive, and can start a restore. So can the host's admins. Only give
+panel access to people you'd trust with the whole server's history, and **not** to the person
+this protects against.
+
+**Off-site copy:** if your host offers Pterodactyl's *Backups* tab (ideally stored on S3), use it.
+The database is written to constantly, so a backup taken while the server runs can catch it
+mid-write. For a guaranteed-clean copy, stop the server, take the backup, then start it again.
+Live capture pauses for those few minutes.
+
 ## Restoring
 
 Always start with `--dry-run`. It shows what would be created and changes nothing.

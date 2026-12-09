@@ -208,7 +208,8 @@ class Daemon:
         while q and now - q[0][0] > 300:
             q.popleft()
         score = sum(w for _, w in q)
-        if score >= 500 and now - self._last_alert.get(gid, 0) > 600:
+        last = self._last_alert.get(gid)
+        if score >= 500 and (last is None or now - last > 600):
             self._last_alert[gid] = now
             text = (
                 f"⚠️ DiscordSquared: mass deletion in guild {gid} (score {score} in 5 min, latest: {what}). "
