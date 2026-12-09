@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -13,8 +15,16 @@ import discord
 from . import api as A
 from .blobs import BlobStore, DownloadError, TooLarge, is_allowed_url
 from .db import Archive, utcnow
+from .progress import Progress
 
 log = logging.getLogger("dsq.backup")
+
+# Progress of the pass running in this task (unset for live capture, so it isn't counted).
+_progress: contextvars.ContextVar[Progress | None] = contextvars.ContextVar("dsq_progress", default=None)
+
+
+def _prog() -> Progress | None:
+    return _progress.get()
 
 
 def _strip_webhook_secrets(hooks: list[dict]) -> list[dict]:
@@ -42,8 +52,12 @@ class BackupEngine:
         download_concurrency: int = 6,
         channel_concurrency: int = 4,
         keep_snapshots: int = 0,
+        status_dir: Path | None = None,
+        progress_every: float = 60,
     ) -> None:
         self.keep_snapshots = keep_snapshots
+        self.status_dir = status_dir
+        self.progress_every = progress_every
         self.api = api
         self.db = archive
         self.blobs = blobs
@@ -63,21 +77,42 @@ class BackupEngine:
             log.info("guild %s: backup already running, skipping", guild_id)
             return {"skipped": True}
         async with lock:
-            started = utcnow()
-            report: dict[str, Any] = {"guild_id": guild_id, "started_at": started, "errors": []}
-            bots: list[dict] = []
-            if members:
-                report["members"], bots = await self._members(guild_id, report)
-            snap_id, new = await self._structure(guild_id, report, bots)
-            report["snapshot_id"], report["snapshot_new"] = snap_id, new
-            if messages:
-                report["messages"] = await self._all_messages(guild_id, report, full_thread_scan)
-            await self.db.meta_set(f"last_sweep_started:{guild_id}", started)
-            report["finished_at"] = utcnow()
-            log.info("guild %s: backup done: %s", guild_id, {k: v for k, v in report.items() if k != "errors"})
-            for err in report["errors"]:
-                log.warning("guild %s: %s", guild_id, err)
-            return report
+            status = self.status_dir / f"status-{guild_id}.json" if self.status_dir else None
+            progress = Progress(guild_id, status)
+            _progress.set(progress)
+            reporter = asyncio.create_task(self._report_loop(progress))
+            try:
+                return await self._run(guild_id, progress, messages, members, full_thread_scan)
+            finally:
+                reporter.cancel()
+                progress.write_status()
+
+    async def _report_loop(self, progress: Progress) -> None:
+        while True:
+            await asyncio.sleep(self.progress_every)
+            progress.report()
+
+    async def _run(
+        self, guild_id: int, progress: Progress, messages: bool, members: bool, full_thread_scan: bool
+    ) -> dict[str, Any]:
+        started = utcnow()
+        report: dict[str, Any] = {"guild_id": guild_id, "started_at": started, "errors": []}
+        bots: list[dict] = []
+        if members:
+            progress.set_phase("members", "fetching member list")
+            report["members"], bots = await self._members(guild_id, report)
+        progress.set_phase("snapshot", "saving server structure, emojis and stickers")
+        snap_id, new = await self._structure(guild_id, report, bots)
+        report["snapshot_id"], report["snapshot_new"] = snap_id, new
+        if messages:
+            report["messages"] = await self._all_messages(guild_id, report, full_thread_scan)
+        await self.db.meta_set(f"last_sweep_started:{guild_id}", started)
+        report["finished_at"] = utcnow()
+        progress.set_phase("done", f"{progress.messages:,} new messages, {progress.files:,} files")
+        log.info("guild %s: backup done: %s", guild_id, {k: v for k, v in report.items() if k != "errors"})
+        for err in report["errors"]:
+            log.warning("guild %s: %s", guild_id, err)
+        return report
 
     # ================================================================== structure
     async def _optional(self, report: dict, what: str, coro) -> Any:
@@ -215,6 +250,9 @@ class BackupEngine:
                 if not page:
                     break
                 await self.db.upsert_members(guild_id, page)
+                if _prog():
+                    _prog().members += len(page)
+                    _prog().phase_detail = f"{_prog().members:,} members fetched"
                 for m in page:
                     u = m["user"]
                     roles = [int(r) for r in m.get("roles", [])]
@@ -257,6 +295,17 @@ class BackupEngine:
         # Threads we know about but never finished (e.g. a previous run was interrupted).
         threads += [t for t in await self.db.incomplete_threads(guild_id) if t["id"] not in seen]
         targets = [c for c in channels if c.get("type") in A.MESSAGE_CHANNEL_TYPES] + threads
+        progress = _prog()
+        if progress:
+            for ch in targets:
+                latest = int(ch["last_message_id"]) if ch.get("last_message_id") else 0
+                cursor = await self.db.channel_cursor(int(ch["id"]))
+                if latest and cursor < latest:
+                    progress.add_channel(int(ch["id"]), cursor, latest)
+            progress.set_phase(
+                "messages", f"{len(progress.work):,} of {len(targets):,} channels+threads have new messages"
+            )
+            progress.report()
         stats = {"channels": 0, "new_messages": 0, "skipped_unchanged": 0, "forbidden": 0}
 
         async def one(ch: dict) -> None:
@@ -295,11 +344,16 @@ class BackupEngine:
             full = True
             last = None
         found: dict[str, dict] = {}
+        parents = [c for c in channels if c.get("type") in A.THREAD_PARENT_TYPES]
+        if _prog():
+            _prog().set_phase("threads", f"scanning {len(parents)} channels for threads")
+        scanned = 0
         for t in await self._optional(report, "active threads", self.api.active_threads(guild_id)) or []:
             found[t["id"]] = t
-        for ch in channels:
-            if ch.get("type") not in A.THREAD_PARENT_TYPES:
-                continue
+        for ch in parents:
+            scanned += 1
+            if _prog():
+                _prog().phase_detail = f"{scanned}/{len(parents)} channels scanned, {len(found):,} threads found"
             kinds = [False] + ([True] if ch["type"] in (0, 5) else [])
             for private in kinds:
                 try:
@@ -351,12 +405,16 @@ class BackupEngine:
             cursor = int(batch[-1]["id"])
             await self.db.set_channel_cursor(cid, cursor)
             total += len(batch)
+            if _prog():
+                _prog().advance(cid, cursor, len(batch))
             if len(batch) < 100:
                 break
         if latest:
             # last_message_id may point at a deleted message we'll never see; don't re-check forever.
             await self.db.set_channel_cursor(cid, latest)
         await self._pins(cid)
+        if _prog():
+            _prog().finish(cid)
         return total
 
     async def _pins(self, channel_id: int) -> None:
@@ -411,6 +469,8 @@ class BackupEngine:
             async with self._dl_sem:
                 blob = await self.blobs.download(self.session, att["url"], max_bytes=self.max_bytes)
             await self.db.record_attachment(att, message_id, sha256=blob.sha256, status="ok")
+            if _prog():
+                _prog().add_file(blob.size)
         except TooLarge:
             await self.db.record_attachment(att, message_id, sha256=None, status="too_large")
         except DownloadError as exc:

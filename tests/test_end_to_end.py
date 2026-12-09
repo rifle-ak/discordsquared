@@ -379,3 +379,15 @@ async def test_backup_keeps_full_roster_after_mass_kick(world):
     everyone = {m["username"]: m for m in await archive.list_members(SRC, include_left=True)}
     assert {"alice", "bob", "dsq"} <= everyone.keys()
     assert everyone["bob"]["left_at"] and not everyone["alice"]["left_at"]
+
+
+async def test_backup_writes_progress_status(world, tmp_path):
+    import json
+
+    api, archive, blobs, _ = world
+    eng = BackupEngine(api, archive, blobs, None, max_attachment_bytes=10_000_000, status_dir=tmp_path)
+    await eng.run(SRC)
+    status = json.loads((tmp_path / f"status-{SRC}.json").read_text())
+    assert status["phase"] == "done"
+    assert status["messages_this_pass"] == 10 and status["files_this_pass"] == 1
+    assert status["channels_done"] == status["channels_total"] > 0
