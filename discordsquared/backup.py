@@ -41,7 +41,9 @@ class BackupEngine:
         max_attachment_bytes: int,
         download_concurrency: int = 6,
         channel_concurrency: int = 4,
+        keep_snapshots: int = 0,
     ) -> None:
+        self.keep_snapshots = keep_snapshots
         self.api = api
         self.db = archive
         self.blobs = blobs
@@ -134,7 +136,25 @@ class BackupEngine:
             "bans": len(bans) if bans is not None else None,
             "bots": len(bots),
         }
-        return await self.db.add_snapshot(guild_id, data, summary)
+        previous = await self.db.latest_snapshot_summary(guild_id)
+        snap_id, new = await self.db.add_snapshot(guild_id, data, summary)
+        if new and previous and looks_like_damage(previous[1], summary):
+            # The server just lost a big chunk of its structure. Pin the last good snapshot so
+            # rotation can never push it out, however many backups run before someone notices.
+            await self.db.set_protected(previous[0], True)
+            msg = (
+                f"structure shrank sharply since snapshot {previous[0]} "
+                f"(channels {previous[1].get('channels')} -> {summary['channels']}, roles "
+                f"{previous[1].get('roles')} -> {summary['roles']}); snapshot {previous[0]} is now protected"
+            )
+            log.critical("guild %s: %s", guild_id, msg)
+            report["errors"].append(msg)
+        if self.keep_snapshots:
+            pruned = await self.db.prune_snapshots(guild_id, self.keep_snapshots)
+            if pruned:
+                log.info("guild %s: rotated out snapshot(s) %s", guild_id, pruned)
+                report["pruned_snapshots"] = pruned
+        return snap_id, new
 
     async def _bans(self, guild_id: int) -> list[dict]:
         out: list[dict] = []
@@ -392,6 +412,15 @@ class BackupEngine:
             await self.db.put_asset("embed_media", ref, blob.sha256)
         except DownloadError:
             pass  # best effort; embed media is secondary
+
+
+def looks_like_damage(old: dict, new: dict, threshold: float = 0.8) -> bool:
+    """True if channels or roles dropped below ``threshold`` of their previous count."""
+    for key in ("channels", "roles"):
+        before, after = old.get(key) or 0, new.get(key) or 0
+        if before >= 5 and after < before * threshold:
+            return True
+    return False
 
 
 def embed_media_ref(url: str) -> str:

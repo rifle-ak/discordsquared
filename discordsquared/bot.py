@@ -77,6 +77,7 @@ class Daemon:
                 max_attachment_bytes=self.settings.max_attachment_bytes,
                 download_concurrency=self.settings.download_concurrency,
                 channel_concurrency=self.settings.channel_concurrency,
+                keep_snapshots=self.settings.keep_snapshots,
             )
             await self._load_role_jobs()
             self._spawn(self._scheduler())
@@ -204,8 +205,17 @@ class Daemon:
                 "before the incident."
             )
             log.critical(text)
+            # The newest snapshot predates this burst of deletions: pin it before the next
+            # scheduled backup records the damage and rotation starts pushing good copies out.
+            self._spawn(self._protect_latest(gid))
             if self.alert_webhook and self.session:
                 self._spawn(self._alert(text))
+
+    async def _protect_latest(self, gid: int) -> None:
+        latest = await self.db.latest_snapshot_summary(gid)
+        if latest:
+            await self.db.set_protected(latest[0], True)
+            log.critical("guild %s: snapshot %s protected from rotation", gid, latest[0])
 
     async def _alert(self, text: str) -> None:
         try:

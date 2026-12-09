@@ -94,6 +94,10 @@ export DSQ_GUILDS=123456789012345678
 
 ### 3. Run it
 
+By default the daemon runs a full backup pass every 12 hours and keeps 2 structure snapshots in
+rotation. Live capture records messages, edits and deletes the whole time in between, so the
+12-hour gap only applies to server *structure* (channels, roles, settings).
+
 The first pass archives the whole history. On a large server that takes hours (Discord returns
 100 messages per request). It's resumable, so just restart it if it's interrupted.
 
@@ -227,7 +231,38 @@ a server with millions of messages takes **days**. Channels replay in parallel
 | `dsq backup --guild ID` | One backup pass now (no daemon) |
 | `dsq verify` | Re-hash every stored file and report missing or corrupt ones |
 | `dsq export-attachment --id ATTACHMENT_ID --out DIR` | Pull a file out of the archive (e.g. one too big to re-upload) |
+| `dsq protect ID` / `dsq unprotect ID` | Exempt a snapshot from rotation, or put it back |
 | `dsq forget-user --user ID` | Delete one person's messages, files and role history from the archive (privacy requests) |
+
+## Backup schedule and rotation
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DSQ_INTERVAL_MINUTES` | `720` (12 h) | Time between full backup passes |
+| `DSQ_KEEP_SNAPSHOTS` | `2` | Structure snapshots kept in rotation (`0` keeps all) |
+
+What rotates and what doesn't:
+
+- **Structure snapshots rotate.** A snapshot holds channels, roles, permissions, settings, emoji
+  lists and bans. A new one is only stored when something actually changed, so "2 in rotation"
+  means the two most recent *different* versions of the server, not the last two runs.
+- **Messages and files never rotate.** They're one incremental archive. Every pass only adds what's
+  new. Rotating them out would delete history you can't get back, and keeping two full copies
+  would double the disk space for every video ever posted.
+
+The risk with a short rotation: if a server gets wrecked and nobody notices for two backup cycles,
+both rotation slots would hold the damaged version. So rotation has these guards:
+
+- If a pass sees channels or roles drop by more than 20%, the previous snapshot is **protected**
+  automatically.
+- When the live nuke alarm fires, the newest snapshot is protected straight away, before the next
+  pass can record the damage.
+- Protected snapshots are never rotated out and don't count toward `DSQ_KEEP_SNAPSHOTS`.
+- Snapshots that a restore job uses are never rotated out.
+
+`dsq snapshots` marks protected ones. Once you've dealt with an incident, put one back into
+rotation with `dsq unprotect ID`. Use `dsq protect ID` to keep any known-good version forever
+(say, before a big reorganisation).
 
 ## Storage
 

@@ -163,6 +163,11 @@ class Archive:
         conn = await aiosqlite.connect(path)
         conn.row_factory = aiosqlite.Row
         await conn.executescript(SCHEMA)
+        # Migration for archives created before snapshot rotation existed.
+        async with conn.execute("PRAGMA table_info(snapshots)") as cur:
+            cols = {r[1] for r in await cur.fetchall()}
+        if "protected" not in cols:
+            await conn.execute("ALTER TABLE snapshots ADD COLUMN protected INTEGER NOT NULL DEFAULT 0")
         await conn.commit()
         return cls(conn)
 
@@ -203,9 +208,40 @@ class Archive:
         await self.conn.commit()
         return cur.lastrowid, True
 
+    async def latest_snapshot_summary(self, guild_id: int) -> tuple[int, dict[str, Any]] | None:
+        async with self.conn.execute(
+            "SELECT id, summary FROM snapshots WHERE guild_id=? ORDER BY id DESC LIMIT 1", (guild_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return (row["id"], json.loads(row["summary"])) if row else None
+
+    async def set_protected(self, snapshot_id: int, protected: bool) -> bool:
+        cur = await self.conn.execute("UPDATE snapshots SET protected=? WHERE id=?", (int(protected), snapshot_id))
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def prune_snapshots(self, guild_id: int, keep: int) -> list[int]:
+        """Keep the ``keep`` newest unprotected snapshots; delete older unprotected ones.
+
+        Never deleted: protected snapshots (pinned by hand or by the incident detector) and
+        snapshots an existing restore job points at. Returns the deleted ids."""
+        if keep < 1:
+            return []
+        async with self.conn.execute(
+            """SELECT id FROM snapshots WHERE guild_id=? AND protected=0
+               AND id NOT IN (SELECT snapshot_id FROM restore_jobs)
+               ORDER BY id DESC LIMIT -1 OFFSET ?""",
+            (guild_id, keep),
+        ) as cur:
+            doomed = [r[0] for r in await cur.fetchall()]
+        if doomed:
+            await self.conn.executemany("DELETE FROM snapshots WHERE id=?", [(i,) for i in doomed])
+            await self.conn.commit()
+        return doomed
+
     async def list_snapshots(self, guild_id: int) -> list[dict[str, Any]]:
         async with self.conn.execute(
-            "SELECT id, created_at, last_seen_at, summary FROM snapshots WHERE guild_id=? ORDER BY id",
+            "SELECT id, created_at, last_seen_at, summary, protected FROM snapshots WHERE guild_id=? ORDER BY id",
             (guild_id,),
         ) as cur:
             rows = await cur.fetchall()
@@ -214,6 +250,7 @@ class Archive:
                 "id": r["id"],
                 "created_at": r["created_at"],
                 "last_seen_at": r["last_seen_at"],
+                "protected": bool(r["protected"]),
                 "summary": json.loads(r["summary"]),
             }
             for r in rows

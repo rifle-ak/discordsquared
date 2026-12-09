@@ -106,3 +106,37 @@ async def test_forget_user_keeps_shared_blobs(db):
     assert orphans == ["a" * 64]  # "b" is still used by user 8's message
     assert await db.get_message(1) is None and await db.get_message(2) is not None
     assert await db.member_roles_for(1, 7, None) is None
+
+
+async def test_rotation_keeps_newest_and_protected(db):
+    ids = [(await db.add_snapshot(1, {"v": i}, {}))[0] for i in range(5)]
+    await db.set_protected(ids[0], True)
+    pruned = await db.prune_snapshots(1, 2)
+    assert sorted(pruned) == ids[1:3]
+    remaining = [s["id"] for s in await db.list_snapshots(1)]
+    assert remaining == [ids[0], ids[3], ids[4]]
+    assert [s["protected"] for s in await db.list_snapshots(1)] == [True, False, False]
+    assert await db.prune_snapshots(1, 0) == []  # 0 = keep everything
+
+
+async def test_rotation_spares_snapshots_used_by_restore_jobs(db):
+    ids = [(await db.add_snapshot(1, {"v": i}, {}))[0] for i in range(4)]
+    await db.create_job(1, 2, ids[0], {})
+    assert sorted(await db.prune_snapshots(1, 2)) == [ids[1]]
+
+
+async def test_migration_adds_protected_column(tmp_path):
+    import aiosqlite
+
+    path = tmp_path / "old.db"
+    async with aiosqlite.connect(path) as c:  # a pre-rotation archive
+        await c.execute(
+            "CREATE TABLE snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, "
+            "created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, sha256 TEXT NOT NULL, summary TEXT NOT NULL, "
+            "data BLOB NOT NULL)"
+        )
+        await c.commit()
+    a = await Archive.open(path)
+    sid, _ = await a.add_snapshot(1, {"x": 1}, {})
+    assert await a.set_protected(sid, True)
+    await a.close()
