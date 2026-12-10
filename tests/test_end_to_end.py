@@ -391,3 +391,24 @@ async def test_backup_writes_progress_status(world, tmp_path):
     assert status["phase"] == "done"
     assert status["messages_this_pass"] == 10 and status["files_this_pass"] == 1
     assert status["channels_done"] == status["channels_total"] > 0
+
+
+async def test_network_error_in_one_channel_does_not_abort_pass(world):
+    import aiohttp
+
+    api, archive, blobs, ids = world
+    real = api.messages_after
+
+    async def flaky(cid, after):
+        if cid == ids["general"]:
+            raise aiohttp.ClientOSError(104, "Connection reset by peer")
+        return await real(cid, after)
+
+    api.messages_after = flaky
+    report = await backup(api, archive, blobs)
+    assert report["incomplete"] and report["messages"]["failed"] == 1
+    assert report["messages"]["new_messages"] == 3  # the thread and forum post still got archived
+    # Connection is back: the retry pass picks up #general.
+    api.messages_after = real
+    report = await backup(api, archive, blobs)
+    assert "incomplete" not in report and report["messages"]["new_messages"] == 7

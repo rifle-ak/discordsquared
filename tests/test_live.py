@@ -104,3 +104,14 @@ async def test_live_join_leave_updates_roster(daemon):
     await _drain(d)
     assert await archive.list_members(GID) == []
     assert len(await archive.list_members(GID, include_left=True)) == 1
+
+
+async def test_temporary_channel_deletes_do_not_trip_alarm(daemon, caplog):
+    import time
+
+    d, _ = daemon
+    fresh = (int(time.time() * 1000) - 60_000 - 1420070400000) << 22  # created a minute ago
+    for i in range(30):
+        await d._channel_delete(GID, {"id": str(fresh + i), "name": f"temp-{i}"})
+    await _drain(d)
+    assert not [r for r in caplog.records if r.levelname == "CRITICAL"]

@@ -21,6 +21,23 @@ from .restore import plan as P
 
 log = logging.getLogger("dsq.bot")
 
+# Channels deleted within this long of being created are treated as temporary.
+TEMP_CHANNEL_SECONDS = 6 * 3600
+
+
+def channel_age_seconds(channel_id: int, now: float | None = None) -> float:
+    created = ((channel_id >> 22) + 1420070400000) / 1000
+    return (time.time() if now is None else now) - created
+
+
+def next_delay(consecutive_failures: int, interval: int) -> int:
+    """Normal interval after a good pass; after a failed one retry soon, backing off
+    10 min, 20 min, 40 min, ... but never waiting longer than the normal interval."""
+    if consecutive_failures == 0:
+        return interval
+    return min(interval, 600 * 2 ** (consecutive_failures - 1))
+
+
 ALERT_WEBHOOK_PREFIXES = ("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/")
 
 
@@ -99,17 +116,27 @@ class Daemon:
 
     async def _scheduler(self) -> None:
         interval = self.settings.interval_minutes * 60
+        failures = 0
         while True:
+            ok = True
             for gid in sorted(self.guilds):
                 if not self.client.get_guild(gid):
                     continue
                 try:
-                    await self.engine.run(gid)
+                    report = await self.engine.run(gid)
+                    if report.get("incomplete"):
+                        ok = False
                 except discord.HTTPException as exc:
+                    ok = False
                     log.error("guild %s: backup failed: HTTP %s %s", gid, exc.status, exc.text)
                 except Exception:
+                    ok = False
                     log.exception("guild %s: backup failed", gid)
-            await asyncio.sleep(interval)
+            failures = 0 if ok else failures + 1
+            delay = next_delay(failures, interval)
+            if not ok:
+                log.warning("backup pass didn't finish; retrying in %s min (progress so far is kept)", delay // 60)
+            await asyncio.sleep(delay)
 
     async def close(self) -> None:
         for t in list(self._tasks):
@@ -167,6 +194,12 @@ class Daemon:
 
     async def _channel_delete(self, gid: int, d: dict) -> None:
         await self.db.mark_channel_gone(int(d["id"]))
+        if channel_age_seconds(int(d["id"])) < TEMP_CHANNEL_SECONDS:
+            # Join-to-create voice rooms, tickets and similar bot-made channels come and go
+            # all day. Deleting one isn't a sign of a nuke.
+            log.info("guild %s: short-lived channel %s (#%s) deleted", gid, d.get("id"), d.get("name"))
+            self._track_deletes(gid, 1, f"temporary channel #{d.get('name')}")
+            return
         log.warning("guild %s: channel %s (#%s) deleted", gid, d.get("id"), d.get("name"))
         self._track_deletes(gid, 50, f"channel #{d.get('name')}")
 
