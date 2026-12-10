@@ -7,13 +7,24 @@ retries and rate-limit buckets for every call made through ``request``.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import logging
 from typing import Any
 
+import aiohttp
 import discord
 from discord.http import Route
 
 CDN = "https://cdn.discordapp.com"
+
+log = logging.getLogger("dsq.api")
+
+# Network hiccups and Discord-side 5xx (after discord.py's own retries) that are worth
+# another try. 4xx responses are real answers and are never retried.
+TRANSIENT_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError, discord.DiscordServerError)
+RETRY_ATTEMPTS = 6
+RETRY_BASE_DELAY = 2.0
 
 # Text-capable channel types (messages can be read from them).
 MESSAGE_CHANNEL_TYPES = {0, 2, 5, 13}  # text, voice (text-in-voice), announcement, stage
@@ -64,7 +75,20 @@ class Api:
             kwargs["params"] = params
         if reason:
             kwargs["reason"] = reason
-        return await self.http.request(Route(method, path, **ids), **kwargs)
+        # Dropped connections are routine on long runs. discord.py only retries them for the
+        # macOS/Windows error codes, not Linux's ECONNRESET (104), so retry here. POST is
+        # left alone: if the request reached Discord, repeating it would create a duplicate.
+        attempts = 1 if method == "POST" else RETRY_ATTEMPTS
+        for attempt in range(attempts):
+            try:
+                return await self.http.request(Route(method, path, **ids), **kwargs)
+            except TRANSIENT_ERRORS as exc:
+                if attempt == attempts - 1:
+                    raise
+                delay = RETRY_BASE_DELAY * 2**attempt
+                log.warning("%s %s: %s; retrying in %ss", method, path, exc.__class__.__name__, delay)
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
 
     # ---------------------------------------------------------------- reads
     async def guild(self, guild_id: int) -> dict:

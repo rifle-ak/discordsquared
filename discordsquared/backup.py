@@ -306,7 +306,7 @@ class BackupEngine:
                 "messages", f"{len(progress.work):,} of {len(targets):,} channels+threads have new messages"
             )
             progress.report()
-        stats = {"channels": 0, "new_messages": 0, "skipped_unchanged": 0, "forbidden": 0}
+        stats = {"channels": 0, "new_messages": 0, "skipped_unchanged": 0, "forbidden": 0, "failed": 0}
 
         async def one(ch: dict) -> None:
             async with self._ch_sem:
@@ -320,6 +320,17 @@ class BackupEngine:
                     return
                 except discord.HTTPException as exc:
                     report["errors"].append(f"channel {ch['id']} ({ch.get('name')}): HTTP {exc.status}")
+                    stats["failed"] += 1
+                    return
+                except A.TRANSIENT_ERRORS as exc:
+                    # Kept going after retries ran out. Its cursor is saved, so the retry pass
+                    # carries on from where this one stopped.
+                    report["errors"].append(f"channel {ch['id']} ({ch.get('name')}): network error {exc!r}")
+                    stats["failed"] += 1
+                    return
+                except Exception:
+                    log.exception("guild %s: channel %s failed", guild_id, ch.get("id"))
+                    stats["failed"] += 1
                     return
                 if n is None:
                     stats["skipped_unchanged"] += 1
@@ -328,6 +339,8 @@ class BackupEngine:
                     stats["new_messages"] += n
 
         await asyncio.gather(*(one(c) for c in targets))
+        if stats["failed"]:
+            report["incomplete"] = True
         if stats["forbidden"]:
             report["errors"].append(
                 f"{stats['forbidden']} channel(s)/thread(s) not readable by the bot. Give it View Channel + "
